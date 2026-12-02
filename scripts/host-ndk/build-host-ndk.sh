@@ -51,12 +51,10 @@ grep -q 'ATTACH-DIAG: create_blob' "$V/src/virglrenderer.c"
 echo '--- ComponentError grep (virglrenderer tree) ---'
 grep -rn 'ComponentError' "$V/src" || echo 'ComponentError: not present in virglrenderer'
 
-# Minimal idempotent attach candidate: a second attach for a typed resource
-# keeps the first (complete) backing and returns success.  Applied after the
-# log patch so the noop path is visible in the same ATTACH-DIAG stream.
-test -f "$REPO/patches/patch_host_attach_noop.py"
+# A typed attach is idempotent only when the existing iovec list stays live.
+# Check the attach contract on the runner before building the Android library.
 python3 "$REPO/patches/patch_host_attach_noop.py" "$V"
-grep -q 'ATTACH-DIAG: noop' "$V/src/virgl_resource.c"
+python3 "$HERE/test_host_attach_ownership.py" "$V/src/virgl_resource.c"
 
 # fix-kbase-evt (A1+A2): decode the CS group-error notification that op3
 # used to read and drop, and route shadow-BO copy accesses (cmd2/cmd3)
@@ -204,7 +202,8 @@ cat "$OUT/mali-strings.txt"
 sha256sum "$OUT/libvirglrenderer.so" > "$OUT/SHA256SUMS"
 printf 'inputs: fix_kbase_evt=%s\n' "${FIX_KBASE_EVT:-0}" > "$OUT/BUILD-INFO.txt"
 printf 'source: MollySophia/virglrenderer@e58441fc6fa6ce73e6545882b43c8c807fe22a11 (tarball)\n' >> "$OUT/BUILD-INFO.txt"
-printf 'chain: patch_host_probe,patch_host_min_import,patch_host_attach_diag,patch_host_attach_noop\n' >> "$OUT/BUILD-INFO.txt"
+printf 'chain: patch_host_probe,patch_host_min_import,patch_host_shared_refcount,patch_host_attach_diag,patch_host_attach_noop\n' >> "$OUT/BUILD-INFO.txt"
+printf 'attach contract: identical list only; runner ownership test passed\n' >> "$OUT/BUILD-INFO.txt"
 if [ "${FIX_KBASE_EVT:-0}" = "1" ]; then
   printf 'chain: +patch_host_kbase_evt\n' >> "$OUT/BUILD-INFO.txt"
   sha256sum "$OUT/fix-kbase-evt.patch" >> "$OUT/SHA256SUMS"

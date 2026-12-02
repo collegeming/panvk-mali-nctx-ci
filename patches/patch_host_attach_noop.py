@@ -1,17 +1,9 @@
 #!/usr/bin/env python3
-"""Minimal host-side idempotent attach for classic typed resources.
+"""Accept an idempotent typed attach only for the currently borrowed list.
 
-The Windows KMD sends a full ATTACH_BACKING (2523 iovs) followed by a smaller
-ATTACH_BACKING for the same resource.  virgl_resource_attach_iov() currently
-rejects the second call with EINVAL once res->iov is set.  The second iov list
-is a subset of the first mapping (same base, later offset), so keeping the
-first backing is the safe minimal behavior.
-
-This patch runs after patch_host_attach_diag.py.  It only changes the duplicate
-branch for resources that have a pipe_resource (classic 3D allocations).  Blob
-resources, including the KB_IMPORT_SHARED / C2 path, keep the original reject
-behavior because their resources are fd/opaque-backed and have no
-pipe_resource.
+A successful attach lets the caller replace its previous iovec storage.
+Returning success while retaining a different list leaves the renderer
+with a stale borrow. A new list requires detaching the previous backing.
 """
 
 from __future__ import annotations
@@ -45,7 +37,8 @@ def main() -> None:
       return EINVAL;
    }""",
         """   if (res->iov) {
-      if (res->pipe_resource) {
+      /* The caller keeps this exact list alive after a successful retry. */
+      if (res->pipe_resource && res->iov == iov && res->iov_count == iov_count) {
          fprintf(stderr,
                  "ATTACH-DIAG: noop res=%u iov_count=%d existing=%d existing_count=%d ret=0\\n",
                  res->res_id, iov_count, res->iov != NULL, res->iov_count);
