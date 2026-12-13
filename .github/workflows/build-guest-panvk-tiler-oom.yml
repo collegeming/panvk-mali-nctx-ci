@@ -1,0 +1,122 @@
+name: build-guest-panvk-tiler-oom
+# Linux guest PanVK (libvulkan_manet.so) built from the same manet baseline the
+# Windows ICD uses, plus the backported CSF tiler-OOM handler fixes
+# (ec7b2f32, 0a65740a, 75217eab, d1f8f92f, c1584b1b, 141f953e and the two
+# CS-builder prerequisites 34ce9f05 / e90d5089).  Artifact-only: nothing here
+# touches a device.
+on:
+  workflow_dispatch:
+    inputs:
+      mesa_ref:
+        description: mesa-manet commit to build
+        required: false
+        default: 57e402a2edb0c67fa5302c85e506d48f086b2cd2
+  push:
+    paths:
+      - 'scripts/panvk-tiler-oom-backport.py'
+      - '.github/workflows/build-guest-panvk-tiler-oom.yml'
+permissions:
+  contents: read
+concurrency:
+  group: panvk-tiler-oom-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 180
+    steps:
+      - name: Checkout CI helpers
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          set -eux
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            build-essential meson ninja-build python3-mako python3-yaml pkg-config bison flex \
+            libdrm-dev libudev-dev libwayland-dev wayland-protocols libx11-dev libxext-dev \
+            libxrandr-dev libxfixes-dev libxcb1-dev libxcb-dri3-dev libxcb-present-dev \
+            libxcb-sync-dev libxcb-shm0-dev libxcb-xfixes0-dev libexpat1-dev zlib1g-dev \
+            libzstd-dev libelf-dev libvulkan-dev glslang-tools xxd libllvmspirvlib-18-dev \
+            libclang-18-dev libclang-cpp18-dev libclang-common-18-dev
+      - name: Install newer Meson in a venv
+        run: |
+          set -eux
+          python3 -m venv "$HOME/meson-venv"
+          "$HOME/meson-venv/bin/pip" install -q --upgrade pip
+          "$HOME/meson-venv/bin/pip" install -q 'meson>=1.4,<2' mako pyyaml packaging
+          echo "$HOME/meson-venv/bin" >> "$GITHUB_PATH"
+      - name: Checkout experimental Mesa PanVK
+        uses: actions/checkout@v4
+        with:
+          repository: MollySophia/mesa-manet
+          ref: ${{ inputs.mesa_ref || '57e402a2edb0c67fa5302c85e506d48f086b2cd2' }}
+          path: mesa
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Fix include names in experimental transport
+        run: |
+          set -eux
+          sed -i 's|kmod/kbase_virtio.h|kmod/mali_kbase_virtio.h|g' \
+            mesa/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c \
+            mesa/src/panfrost/vulkan/panvk_device_memory.c
+          grep -R 'kbase_virtio.h' mesa/src/panfrost | sort
+      - name: Backport the CSF tiler OOM handler fixes
+        run: |
+          set -eux
+          python3 scripts/panvk-tiler-oom-backport.py mesa
+          # Fail closed: the backport has to be visible in the tree that builds.
+          eh=mesa/src/panfrost/vulkan/csf/panvk_vX_exception_handler.c
+          for m in 'cs_scratch_reg32(b, 16)' 'cs_flush_stores(&b);' \
+                   'cs_move32_to(&b, flush_id, 0);' \
+                   'TILER_OOM_CTX_FIELD_OFFSET(ir_final_fbds)' \
+                   'cs_function_dont_restore(&handler, fbd_pointer)'; do
+            grep -Fq "$m" "$eh" || { echo "missing backport marker: $m" >&2; exit 1; }
+          done
+          ! grep -Fq 'fb_tag.opaque[0]' "$eh"
+          ! grep -Fq 'calc_tiler_oom_handler_idx' \
+              mesa/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+          git -C mesa status --porcelain | head -20 || true
+      - name: Build PanVK with kbase virtio kmod
+        run: |
+          set -eux
+          cd mesa
+          meson setup build \
+            -Dbuildtype=release -Dwerror=false \
+            -Dvulkan-drivers=panfrost -Dgallium-drivers= \
+            -Dpanfrost-kmds=kbase \
+            -Dplatforms=wayland -Dglx=disabled -Degl=disabled \
+            -Dgles1=disabled -Dgles2=disabled
+          ninja -C build -j"$(nproc)"
+          find build -name 'libvulkan_manet.so*' -ls
+      - name: Stage ICD payload
+        run: |
+          set -eux
+          mkdir -p out
+          lib=$(find mesa/build -name 'libvulkan_manet.so*' | head -1)
+          test -n "$lib"
+          cp "$lib" out/libvulkan_manet.so
+          cat > out/panvk_icd.json <<'JSON'
+          {
+            "file_format_version": "1.0.0",
+            "ICD": {
+              "library_path": "/opt/panvk/libvulkan_manet.so",
+              "api_version": "1.3.0"
+            }
+          }
+          JSON
+          sha256sum out/libvulkan_manet.so | tee out/SHA256SUMS
+          cat > out/BUILD-INFO.txt <<INFO
+          mesa_ref=mesa-manet@${{ inputs.mesa_ref || '57e402a2edb0c67fa5302c85e506d48f086b2cd2' }}
+          patch=scripts/panvk-tiler-oom-backport.py
+          backport=ec7b2f32,0a65740a,75217eab,d1f8f92f,c1584b1b,141f953e,34ce9f05,e90d5089(reserve-only)
+          ci_sha=${{ github.sha }}
+          ci_run=${{ github.run_id }}
+          INFO
+          cat out/BUILD-INFO.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: panvk-icd-tiler-oom-${{ github.run_id }}
+          path: out/
+          if-no-files-found: error
