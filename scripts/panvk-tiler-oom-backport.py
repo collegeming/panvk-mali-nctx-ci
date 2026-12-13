@@ -50,6 +50,7 @@ misses = []
 # written out only when no anchor missed, so a failed run never leaves a
 # half-patched tree behind.
 cache = {}
+eols = {}
 
 
 def _load(rel):
@@ -57,12 +58,15 @@ def _load(rel):
         p = root / rel
         if not p.exists():
             return None
-        # newline="" keeps the file byte-faithful: a text-mode round trip
-        # would rewrite LF as CRLF on the Windows runner and leave the tree
-        # with mixed line endings.
-        with open(p, "r", encoding="utf-8", errors="surrogateescape",
-                  newline="") as f:
-            cache[rel] = f.read()
+        with open(p, "rb") as f:
+            raw = f.read()
+        text = raw.decode("utf-8", errors="surrogateescape")
+        # The Windows runner checks Mesa out with core.autocrlf=true, so the
+        # anchors have to be matched on LF-normalized text; the original line
+        # ending is restored on write so the tree keeps a single style.
+        crlf = text.count("\r\n")
+        eols[rel] = "\r\n" if crlf > text.count("\n") - crlf else "\n"
+        cache[rel] = text.replace("\r\n", "\n")
     return cache[rel]
 
 EH = "src/panfrost/vulkan/csf/panvk_vX_exception_handler.c"
@@ -568,13 +572,11 @@ for rel, needle in ((EH, "fb_tag.opaque[0]"), (CD, "calc_tiler_oom_handler_idx")
 if not misses and not DRY_RUN:
     for rel, s in cache.items():
         p = root / rel
-        with open(p, "r", encoding="utf-8", errors="surrogateescape",
-                  newline="") as f:
-            current = f.read()
-        if current != s:
-            with open(p, "w", encoding="utf-8", errors="surrogateescape",
-                      newline="") as f:
-                f.write(s)
+        out = s.replace("\n", eols[rel]) if eols[rel] == "\r\n" else s
+        data = out.encode("utf-8", errors="surrogateescape")
+        if p.read_bytes() != data:
+            with open(p, "wb") as f:
+                f.write(data)
 
 print(f"patch_mesa_tiler_oom: {len(applied)} edits applied, "
       f"{len(skipped)} already in place, {len(misses)} misses")

@@ -94,7 +94,9 @@ jobs:
         run: |
           set -eux
           mkdir -p out
-          lib=$(find mesa/build -name 'libvulkan_manet.so*' | head -1)
+          # -type f: the meson target directory is also called
+          # libvulkan_manet.so.p and `find` may list it first.
+          lib=$(find mesa/build -name 'libvulkan_manet.so*' -type f | head -1)
           test -n "$lib"
           cp "$lib" out/libvulkan_manet.so
           cat > out/panvk_icd.json <<'JSON'
